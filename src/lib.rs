@@ -30,7 +30,9 @@ use sha3::{Digest, Sha3_256};
 
 pub mod attest;
 pub mod canonical;
+pub mod envelope;
 pub mod identity;
+pub mod inprocess_verify;
 pub mod report;
 pub mod signed_report;
 

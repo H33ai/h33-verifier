@@ -26,6 +26,8 @@ use sha3::{Digest, Sha3_384};
 use std::path::Path;
 use std::process::Command;
 
+use crate::inprocess_verify::{verify_in_process, InProcessTriplePqVerdict};
+
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub schema_version: String,
@@ -77,6 +79,16 @@ pub struct AttestReport {
     pub overall: String,
     pub overall_explanation: String,
     pub verifier_version: String,
+    /// Wave 5A · P · 2026-07-06. Count of pillars whose bundle carried
+    /// a triple_pq_signature_bundle marker AND verified in-process via
+    /// `h33_envelope::signing_policy::TriplePqPolicy`.
+    #[serde(default)]
+    pub in_process_triple_pq_verified: usize,
+    /// Count of pillars whose bundle carried a marker but failed
+    /// in-process verification (signature invalid, malformed marker,
+    /// key parse failure, etc). Any such pillar's `verdict` is FAIL.
+    #[serde(default)]
+    pub in_process_triple_pq_failed: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +106,15 @@ pub struct PillarResult {
     pub verifier_command: String,
     pub verdict: String,
     pub notes: Vec<String>,
+    /// Wave 5A · P · 2026-07-06. In-process triple-PQ verdict for
+    /// bundles that opt in via a `triple_pq_signature_bundle` marker.
+    /// `None` when the bundle was not fetched (nothing to inspect);
+    /// `Some(NotApplicable)` when fetched but the bundle lacks the
+    /// marker (existing `verifier_command` shell-out remains the
+    /// trust path); `Some(Verified/Failed/MalformedMarker)` when the
+    /// marker was present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_process_triple_pq: Option<InProcessTriplePqVerdict>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +181,10 @@ pub fn run_attest(
     let mut any_fail = false;
     let mut any_verified = false;
     let mut all_verified = true;
+    // Wave 5A · P counters — populated from per-pillar
+    // `in_process_triple_pq` verdict below.
+    let mut in_process_triple_pq_verified: usize = 0;
+    let mut in_process_triple_pq_failed: usize = 0;
 
     for p in &manifest.pillars {
         let mut notes = Vec::new();
@@ -174,6 +199,10 @@ pub fn run_attest(
             is_placeholder: false,
         };
         let mut verdict_fail = false;
+        // Wave 5A · P · 2026-07-06. In-process triple-PQ verdict for
+        // this pillar. `None` until the bundle is fetched + parsed as
+        // JSON (nothing to inspect otherwise).
+        let mut in_process_triple_pq: Option<InProcessTriplePqVerdict> = None;
 
         let manifest_status_upper = p.status.to_uppercase();
 
@@ -199,6 +228,52 @@ pub fn run_attest(
                     // Structural: is it JSON? Does it have a schema_version?
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                         structural.is_json = true;
+
+                        // Wave 5A · P · 2026-07-06. Attempt in-process
+                        // triple-PQ verification. Fail-closed: if the
+                        // bundle carries the opt-in marker but
+                        // signature verification fails, this pillar's
+                        // verdict flips to FAIL. Bundles without the
+                        // marker classify NotApplicable and the
+                        // pre-Wave-5A shell-out path (via
+                        // `verifier_command`) remains the trust path
+                        // for this pillar.
+                        let verdict = verify_in_process(&v);
+                        match &verdict {
+                            InProcessTriplePqVerdict::Verified {
+                                policy_id,
+                                signed_message_len_bytes,
+                                ..
+                            } => {
+                                in_process_triple_pq_verified += 1;
+                                notes.push(format!(
+                                    "in-process triple-PQ VERIFIED under policy={policy_id} over {signed_message_len_bytes} signed bytes"
+                                ));
+                            }
+                            InProcessTriplePqVerdict::Failed { policy_id, error } => {
+                                in_process_triple_pq_failed += 1;
+                                notes.push(format!(
+                                    "in-process triple-PQ FAILED under policy={}: {error}",
+                                    policy_id.as_deref().unwrap_or("<unknown>"),
+                                ));
+                                verdict_fail = true;
+                            }
+                            InProcessTriplePqVerdict::MalformedMarker { error } => {
+                                in_process_triple_pq_failed += 1;
+                                notes.push(format!(
+                                    "in-process triple-PQ marker malformed (bundle opted in but shape rejected): {error}",
+                                ));
+                                verdict_fail = true;
+                            }
+                            InProcessTriplePqVerdict::NotApplicable { .. } => {
+                                // Silent — the vast majority of
+                                // pre-Wave-5A bundles will hit this
+                                // branch. The verifier_command shell-
+                                // out path remains unchanged.
+                            }
+                        }
+                        in_process_triple_pq = Some(verdict);
+
                         if let Some(sv) = v.get("schema_version").and_then(|s| s.as_str()) {
                             structural.schema_version_present = true;
                             if let Some(expected) = expected_schema_for_pillar(p.pillar) {
@@ -286,6 +361,7 @@ pub fn run_attest(
             verifier_command: p.verifier_command.clone(),
             verdict,
             notes,
+            in_process_triple_pq,
         });
     }
 
@@ -312,6 +388,8 @@ pub fn run_attest(
         overall,
         overall_explanation: explanation,
         verifier_version: verifier_version.to_string(),
+        in_process_triple_pq_verified,
+        in_process_triple_pq_failed,
     };
 
     Ok((report, !any_fail))

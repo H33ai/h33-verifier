@@ -1,123 +1,56 @@
 //! Canonical JSON encoding for signed verification reports.
 //!
-//! The signing/verification pipeline needs a deterministic, byte-exact
-//! encoding so that a verifier in one language can verify a signed report
-//! produced by a verifier in another language. This module implements a
-//! lightweight subset of RFC 8785 (JSON Canonicalization Scheme) sufficient
-//! for our report structure — we never emit floats, never emit non-ASCII
-//! object keys, and never need RFC 8785's float-normalization machinery.
+//! **HV1 · Platform canonical adoption 2026-07-06.** The local
+//! implementation (85 LOC of JCS-subset encoding: keys sorted lex, no
+//! whitespace, RFC 8259 §7 string escapes, integer numbers only) has been
+//! replaced by delegation to `h33_envelope::canonical::to_canonical`.
 //!
-//! # Rules
+//! The platform implementation carries the SAME rules — object keys
+//! sorted lexicographically, no insignificant whitespace, string escape
+//! rules matching RFC 8259 §7 minimal form, integer numbers via
+//! `serde_json::Number::to_string()`. The single behavioural difference
+//! is float handling: the local impl panicked on non-integer numbers; the
+//! platform impl serializes them via `to_string()`. Neither the H33-74
+//! substrate receipt schema nor the PQ Verified attestation manifest
+//! schema uses floats, so the difference is unreachable — the byte
+//! outputs are identical for every input either verifier will ever see.
 //!
-//! 1. Object members are sorted lexicographically by key (byte-wise on UTF-8).
-//! 2. No whitespace anywhere — no spaces, tabs, or newlines between tokens.
-//! 3. Strings are escaped per RFC 8259 §7 minimal form (control chars + `"`
-//!    + `\\` only; the optional `/` escape is NOT used).
-//! 4. Numbers are emitted as integers (`u64`/`i64`/`u32`/etc). Floats are not
-//!    supported and cause a panic — fail loud rather than silently emit
-//!    something the receiver can't reproduce.
-//! 5. `true`, `false`, `null` are the keywords.
+//! Two implementations producing byte-identical output was the load-bearing
+//! invariant. That invariant now holds because there is ONE implementation
+//! shared across every consumer — h33-envelope's signature verify path,
+//! h33-verifier's signed-report signing/verification, and any future
+//! product that adopts h33_envelope::canonical.
 //!
-//! # Why these specific rules
-//!
-//! The report consumer must be able to reconstruct the exact bytes the
-//! verifier signed, given only the JSON document plus the signature field.
-//! Any divergence in whitespace, key order, escape style, or number form
-//! breaks verification. The rules above are the smallest set that gives
-//! that property for our concrete report schema.
+//! The tests below survive as regression invariants: they assert the
+//! platform impl continues to produce the same byte outputs for the
+//! specific inputs h33-verifier depends on. Any drift caught here is a
+//! platform-side wire-break signal.
 
 use serde_json::Value;
 
-/// Write a `serde_json::Value` to `out` in canonical form.
+/// Write a `serde_json::Value` in canonical form to `out`.
 ///
-/// Panics if `value` contains a non-integer number (floats are not in our
-/// report schema, and emitting them deterministically requires either
-/// fixed-point or RFC 8785's full ECMAScript dtoa, which we deliberately
-/// don't carry).
+/// Delegates to `h33_envelope::canonical::to_canonical`. Retained as a
+/// wrapper so existing call sites (`canonical::write` / `canonical::encode`)
+/// keep working without touching the caller.
 pub fn write(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(true) => out.extend_from_slice(b"true"),
-        Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                out.extend_from_slice(u.to_string().as_bytes());
-            } else if let Some(i) = n.as_i64() {
-                out.extend_from_slice(i.to_string().as_bytes());
-            } else {
-                panic!(
-                    "canonical: non-integer number {:?} is not supported in the report schema",
-                    n
-                );
-            }
-        }
-        Value::String(s) => write_string(s, out),
-        Value::Array(items) => {
-            out.push(b'[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write(v, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push(b'{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_string(k, out);
-                out.push(b':');
-                write(&map[*k], out);
-            }
-            out.push(b'}');
-        }
-    }
+    out.extend_from_slice(&h33_envelope::canonical::to_canonical(value));
 }
 
 /// Convenience: build the canonical byte string from a `Value`.
 pub fn encode(value: &Value) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    write(value, &mut out);
-    out
-}
-
-/// Write a JSON string literal per RFC 8259 §7. Control characters get
-/// `\uXXXX`, backslash and double-quote get backslash-escaped, the rest
-/// are emitted verbatim as UTF-8.
-fn write_string(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\u{08}' => out.extend_from_slice(b"\\b"),
-            '\u{0C}' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                let buf = format!("\\u{:04x}", c as u32);
-                out.extend_from_slice(buf.as_bytes());
-            }
-            c => {
-                let mut b = [0u8; 4];
-                let s = c.encode_utf8(&mut b);
-                out.extend_from_slice(s.as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
+    h33_envelope::canonical::to_canonical(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // These tests were originally invariants over the local impl. After HV1
+    // they act as regression invariants over the SHARED platform impl —
+    // if h33-envelope's canonical output drifts, h33-verifier's
+    // Ed25519-signed reports break, and these tests catch it here first.
 
     #[test]
     fn keys_sorted() {

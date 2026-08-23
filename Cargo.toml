@@ -25,6 +25,14 @@ serde_json = "1.0"
 hex = "0.4"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+# HV1 · h33-verifier ↔ h33_envelope::canonical integration 2026-07-06.
+# The local canonical.rs implementation (JCS-subset — keys sorted lex,
+# no whitespace, RFC 8259 §7 string escapes, integer numbers only) is
+# byte-identical to the platform's h33_envelope::canonical. Replacing
+# eliminates the duplicated implementation and makes h33-verifier a real
+# consumer of the platform Canonical capability. Shared by H33-74 receipt
+# verification AND PQ Verified attestation manifest walking.
+h33-envelope = { path = "../h33-dmp/crates/h33-envelope" }
 
 [dev-dependencies]
 # none — fixtures are .json files, asserts are stdlib
