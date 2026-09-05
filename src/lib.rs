@@ -34,6 +34,7 @@ pub mod identity;
 pub mod mode2;
 pub mod pq;
 pub mod pubkeys;
+pub mod receipt_digest;
 pub mod report;
 pub mod signed_report;
 
