@@ -159,10 +159,22 @@ pub fn verify_receipt(input: &VerifyInput<'_>) -> VerificationReport {
     let mode_2_check = input.mode2.as_ref().and_then(|(bundle_bytes, pubkeys_json)| {
         // Pass the actual on_chain_hash from the receipt; Mode 2 confirms
         // the bundle's embedded signing_message links to this hash.
+        //
+        // The RAW RECEIPT BYTES go through too. Mode 2 recomputes the
+        // receipt's own verification digest `c` from the bundle and the
+        // public keys and compares it to `receipt[1..33]`. Without that, the
+        // 42-byte half of the 74-byte product would contribute exactly one
+        // bit to the verdict — `len == 42` — and a receipt whose entire
+        // cryptographic payload was zero would still pass.
         let mut oc_32 = [0u8; 32];
         if on_chain_hash_length_32 {
             oc_32.copy_from_slice(input.on_chain_hash);
-            Some(crate::mode2::run_mode2(bundle_bytes, pubkeys_json, &oc_32))
+            Some(crate::mode2::run_mode2(
+                bundle_bytes,
+                pubkeys_json,
+                &oc_32,
+                input.receipt_bytes,
+            ))
         } else {
             None
         }
@@ -218,7 +230,8 @@ pub const PROVEN_LIST_WITH_MODE_2: &[&str] = &[
     "Mode 2: ML-DSA-65 signature in the supplied bundle opens to signing_message under the supplied dilithium public key.",
     "Mode 2: FALCON-512 signature in the supplied bundle opens to signing_message under the supplied falcon public key.",
     "Mode 2: SPHINCS+-SHA2-128f-simple signature in the supplied bundle opens to signing_message under the supplied sphincs public key.",
-    "Mode 2: Bundle's signing_message equals the receipt's on_chain_hash — the bundle is for THIS receipt and no other.",
+    "Mode 2: Bundle's signing_message equals the receipt's on_chain_hash — the bundle is over the same 32-byte anchor as the receipt.",
+    "Mode 2: The receipt's own verification digest c (receipt[1..33]) was INDEPENDENTLY RECOMPUTED from the supplied bundle and public keys and matched byte-for-byte. This is what makes the bundle THIS receipt's bundle and no other: a bundle re-signed under different keys over the same anchor satisfies the signing_message link but fails here.",
     "Mode 2: The receipt is bound to all three NIST hardness assumptions (module lattices + NTRU lattices + stateless hash signatures) simultaneously. Forgery requires breaking all three.",
 ];
 
